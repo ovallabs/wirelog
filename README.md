@@ -94,7 +94,7 @@ or [doc.go](doc.go).
 go get github.com/ovallabs/wirelog
 ```
 
-Requires Go 1.22+.
+Requires Go 1.27+.
 
 ---
 

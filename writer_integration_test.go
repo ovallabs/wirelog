@@ -4,10 +4,13 @@ package wirelog
 
 // Requires the docker-compose Postgres: docker compose up -d, then
 // go test -tags integration -run TestWriterAgainstRealPostgres .
+// WIRELOG_INTEGRATION_DSN overrides the database, e.g. when 5439 is taken.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -15,7 +18,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const integrationDBURL = "postgres://wirelog:wirelog@localhost:5439/wirelog?sslmode=disable"
+var integrationDBURL = cmp.Or(os.Getenv("WIRELOG_INTEGRATION_DSN"),
+	"postgres://wirelog:wirelog@localhost:5439/wirelog?sslmode=disable")
 
 // TestWriterAgainstRealPostgres exercises New → enqueue → Close against the
 // docker-compose database, verifying row counts, NULL mapping, and jsonb
@@ -99,5 +103,47 @@ func TestWriterAgainstRealPostgres(t *testing.T) {
 	var e string
 	if err := errText.Scan(&e); err != nil || e != "context deadline exceeded" {
 		t.Errorf("error column = %q (%v), want stored error text", e, err)
+	}
+}
+
+// TestWriterKeepsBatchWithHostileText checks a record carrying NUL bytes and
+// invalid UTF-8 lands alongside its neighbours instead of failing the batch.
+func TestWriterKeepsBatchWithHostileText(t *testing.T) {
+	ctx := context.Background()
+	provider := fmt.Sprintf("it-nul-%d", time.Now().UnixNano())
+
+	wl, err := New(ctx, integrationDBURL, WithAutoMigrate(true), WithBatchSize(3), WithFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("New: %v (is docker compose up?)", err)
+	}
+	hostile := record{
+		provider: provider, consumer: "c\x00", operation: "op\xff", path: "/x/\x00", method: "GET",
+		outcome: outcomeSuccess, internalRef: "r\x00", callErr: "e\xff",
+		requestHeaders: map[string]string{"X-A": "v\x00"},
+		requestBody:    []byte(`{"a":"x\u0000y"}`),
+		tags:           map[string]any{"k": "\x00"},
+	}
+	for _, rec := range []record{{provider: provider, outcome: outcomeSuccess}, hostile, {provider: provider, outcome: outcomeSuccess}} {
+		wl.ch <- rec
+	}
+	wl.Close()
+	if dropped := wl.Dropped(); dropped != 0 {
+		t.Fatalf("Dropped = %d, want 0", dropped)
+	}
+
+	pool, err := pgxpool.New(ctx, integrationDBURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	defer func() {
+		_, _ = pool.Exec(context.Background(), "delete from provider_api_logs where provider = $1", provider)
+	}()
+	var n int
+	if err := pool.QueryRow(ctx, "select count(*) from provider_api_logs where provider = $1", provider).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("rows = %d, want all 3", n)
 	}
 }

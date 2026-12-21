@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // pgInserter must satisfy the seam the writer runs against.
@@ -214,5 +215,49 @@ func TestJSONTagsUnmarshalableBecomesNull(t *testing.T) {
 	}
 	if got := jsonTags(nil); got != nil {
 		t.Errorf("jsonTags(nil) = %v, want nil", got)
+	}
+}
+
+// TestCleanTextAndJSON checks NUL bytes, \u0000 escapes and invalid UTF-8 are
+// removed while escaped backslashes survive.
+func TestCleanTextAndJSON(t *testing.T) {
+	cases := []struct{ name, got, want string }{
+		{"clean text untouched", cleanText("/v1/x"), "/v1/x"},
+		{"nul byte dropped", cleanText("/x/\x00y"), "/x/y"},
+		{"invalid utf8 replaced", cleanText("a\xffb"), "a\uFFFDb"},
+		{"nul escape dropped", cleanJSON(`{"a":"x\u0000y"}`), `{"a":"xy"}`},
+		{"escaped backslash kept", cleanJSON(`{"a":"\\u0000"}`), `{"a":"\\u0000"}`},
+		{"escape after escaped backslash dropped", cleanJSON(`{"a":"\\\u0000"}`), `{"a":"\\"}`},
+		{"invalid utf8 in json replaced", cleanJSON("{\"a\":\"\xff\"}"), "{\"a\":\"\uFFFD\"}"},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// TestBuildInsertCleansHostileValues checks every text and jsonb argument is
+// free of what Postgres rejects, so one request cannot fail its batch.
+func TestBuildInsertCleansHostileValues(t *testing.T) {
+	rec := record{
+		provider: "p", consumer: "c\x00", operation: "op", endpoint: "/x/{id}", path: "/x/\x00",
+		method: "GET", outcome: outcomeSuccess, internalRef: "r\xff", idempotencyKey: "\x00",
+		requestHeaders: map[string]string{"X-A": "v\x00"},
+		requestBody:    []byte(`{"a":"\u0000"}`),
+		callErr:        "e\x00", tags: map[string]any{"k": "\x00"},
+	}
+	_, args := buildInsert([]record{rec}, "provider_api_logs")
+	for i, arg := range args {
+		s, ok := arg.(string)
+		if !ok {
+			continue
+		}
+		if strings.ContainsRune(s, 0) || strings.Contains(s, `\u0000`) || !utf8.ValidString(s) {
+			t.Errorf("arg %d = %q, still holds a value Postgres rejects", i+1, s)
+		}
+	}
+	if args[13] != nil {
+		t.Errorf("idempotency_key = %v, want NULL once its only byte is removed", args[13])
 	}
 }

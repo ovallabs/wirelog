@@ -367,9 +367,12 @@ Extend it per provider with `WithExtraMaskFields(...)` (it **appends**, never
 replaces). Keys are matched **canonically** — case-insensitive with separators
 stripped — so `account_number` also masks `accountNumber` and `account-number`;
 a whole-word field like `first_name` still does not match `receiver_first_name`.
-Bodies are truncated to `MaxBodyBytes` (default 16384) **before**
-parsing; a body that isn't valid JSON (or was cut mid-token) is stored as
-`{"_raw": "…", "_truncated": true}`. Empty bodies become SQL NULL.
+Bodies are masked in full, then capped: a masked body larger than
+`MaxBodyBytes` (default 16384), or a body that is neither JSON nor a form, is
+stored as `{"_omitted": "too_large" | "unparsed", "bytes": N}` so unmasked bytes
+never persist. Bodies over 4× the cap are not parsed at all. Text columns and
+jsonb values are stripped of NUL bytes and invalid UTF-8 before insert, so one
+bad record cannot fail its batch. Empty bodies become SQL NULL.
 
 > **Always build configs with `wirelog.NewConfig`.** A literal
 > `wirelog.Config{...}` opts out of the shared defaults — its `MaskFields` stays

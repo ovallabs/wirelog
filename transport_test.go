@@ -220,7 +220,7 @@ func TestRoundTripSizesWithCaptureBodiesFalse(t *testing.T) {
 
 // TestRoundTripBodyIntactBeyondMaxBodyBytes checks, over the wire, that a
 // response larger than MaxBodyBytes reaches the caller byte-for-byte while
-// the stored copy truncates.
+// the stored copy is replaced by the too_large marker.
 func TestRoundTripBodyIntactBeyondMaxBodyBytes(t *testing.T) {
 	big := []byte(`{"data":"` + strings.Repeat("x", 100_000) + `"}`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -249,8 +249,8 @@ func TestRoundTripBodyIntactBeyondMaxBodyBytes(t *testing.T) {
 	if err := json.Unmarshal(rec.responseBody, &v); err != nil {
 		t.Fatalf("stored body invalid JSON: %v", err)
 	}
-	if v["_truncated"] != true {
-		t.Errorf("stored body _truncated = %v, want true", v["_truncated"])
+	if v["_omitted"] != omittedTooLarge || v["bytes"] != float64(len(big)) {
+		t.Errorf("stored body = %v, want the too_large marker with the full size", v)
 	}
 	if rec.responseSize != int64(len(big)) {
 		t.Errorf("responseSize = %d, want full %d despite truncated capture", rec.responseSize, len(big))

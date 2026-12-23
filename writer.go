@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -156,9 +157,10 @@ func buildInsert(records []record, table string) (string, []any) {
 		}
 		query.WriteByte(')')
 		args = append(args,
-			rec.provider, rec.consumer, rec.operation, rec.endpoint, rec.path, rec.method,
+			cleanText(rec.provider), cleanText(rec.consumer), cleanText(rec.operation),
+			cleanText(rec.endpoint), cleanText(rec.path), cleanText(rec.method),
 			nullText(rec.remoteIP),
-			nullInt(rec.statusCode), rec.outcome, rec.latencyMS, rec.requestSize, rec.responseSize,
+			nullInt(rec.statusCode), cleanText(rec.outcome), rec.latencyMS, rec.requestSize, rec.responseSize,
 			nullText(rec.internalRef), nullText(rec.idempotencyKey),
 			jsonHeaders(rec.requestHeaders), jsonBody(rec.requestBody),
 			jsonHeaders(rec.responseHeaders), jsonBody(rec.responseBody),
@@ -170,10 +172,43 @@ func buildInsert(records []record, table string) (string, []any) {
 
 // nullText maps the empty string to SQL NULL for nullable text columns.
 func nullText(s string) any {
-	if s == "" {
+	if s = cleanText(s); s == "" {
 		return nil
 	}
 	return s
+}
+
+// cleanText drops NUL bytes and replaces invalid UTF-8, both of which make
+// Postgres reject the whole multi-row INSERT.
+func cleanText(s string) string {
+	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) {
+		return s
+	}
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
+}
+
+// cleanJSON drops \u0000 escapes, which jsonb rejects, and replaces invalid
+// UTF-8; an escaped backslash followed by u0000 is left intact.
+func cleanJSON(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if !strings.Contains(s, `\u0000`) {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			out.WriteByte(s[i])
+			continue
+		}
+		if strings.HasPrefix(s[i:], `\u0000`) {
+			i += len(`\u0000`) - 1
+			continue
+		}
+		out.WriteString(s[i : i+2])
+		i++
+	}
+	return out.String()
 }
 
 // nullInt maps 0 to SQL NULL for status_code.
@@ -190,7 +225,7 @@ func jsonBody(b []byte) any {
 	if len(b) == 0 {
 		return nil
 	}
-	return string(b)
+	return cleanJSON(string(b))
 }
 
 // jsonHeaders marshals a flattened header map for its jsonb param; nil means NULL.
@@ -202,7 +237,7 @@ func jsonHeaders(headers map[string]string) any {
 	if err != nil {
 		return nil
 	}
-	return string(encoded)
+	return cleanJSON(string(encoded))
 }
 
 // jsonTags marshals tags for their jsonb param; nil maps and unmarshalable
@@ -215,5 +250,5 @@ func jsonTags(tags map[string]any) any {
 	if err != nil {
 		return nil
 	}
-	return string(encoded)
+	return cleanJSON(string(encoded))
 }

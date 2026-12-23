@@ -126,7 +126,7 @@ func TestCopyBodyReadErrorReplayedToCaller(t *testing.T) {
 
 // TestSwapBodyCallerGetsIdenticalBytesWhileCaptureTruncates checks the swap
 // end-to-end: the caller reads the full body byte-for-byte while the stored
-// copy is truncated and marked.
+// copy is replaced by the too_large marker.
 func TestSwapBodyCallerGetsIdenticalBytesWhileCaptureTruncates(t *testing.T) {
 	big := []byte(`{"data":"` + strings.Repeat("x", 100_000) + `"}`)
 	full, err := copyBody(io.NopCloser(bytes.NewReader(big)))
@@ -148,7 +148,7 @@ func TestSwapBodyCallerGetsIdenticalBytesWhileCaptureTruncates(t *testing.T) {
 	if err := json.Unmarshal(stored, &v); err != nil {
 		t.Fatalf("stored copy is not valid JSON: %v", err)
 	}
-	if v["_truncated"] != true {
-		t.Errorf("stored copy _truncated = %v, want true", v["_truncated"])
+	if v["_omitted"] != omittedTooLarge {
+		t.Errorf("stored copy = %v, want the too_large marker", v)
 	}
 }

@@ -158,19 +158,24 @@ func TestMaskBodyCustomMasker(t *testing.T) {
 	}
 }
 
-// TestMaskBodyNonJSONWrap checks non-JSON bodies wrap as {"_raw": ...}
-// without a spurious truncation marker.
-func TestMaskBodyNonJSONWrap(t *testing.T) {
-	out := maskBody([]byte("plain text, not json"), 16384, maskFieldSet(nil), nil, "")
+// TestMaskBodyNonJSONStoresSizeOnly checks bodies that cannot be masked
+// keep only their size, never their text.
+func TestMaskBodyNonJSONStoresSizeOnly(t *testing.T) {
+	for _, body := range []string{"plain text, bvn=22222222222", `<x><bvn>22222222222</bvn></x>`, "1e999"} {
+		out := maskBody([]byte(body), 16384, maskFieldSet(defaultMaskFields), nil, "")
+		assertOmitted(t, out, omittedUnparsed, len(body))
+	}
+}
+
+// assertOmitted checks out is the size-only marker with reason and size.
+func assertOmitted(t *testing.T, out []byte, reason string, size int) {
+	t.Helper()
 	var v map[string]any
 	if err := json.Unmarshal(out, &v); err != nil {
-		t.Fatalf("wrap is not valid JSON: %v", err)
+		t.Fatalf("marker is not valid JSON: %v", err)
 	}
-	if v["_raw"] != "plain text, not json" {
-		t.Errorf("_raw = %v, want original text", v["_raw"])
-	}
-	if _, present := v["_truncated"]; present {
-		t.Error("_truncated present on an untruncated body")
+	if len(v) != 2 || v["_omitted"] != reason || v["bytes"] != float64(size) {
+		t.Errorf("stored = %s, want only _omitted=%q and bytes=%d", out, reason, size)
 	}
 }
 
@@ -201,47 +206,42 @@ func TestMaskBodyFormEncodedMasksMatchedKeys(t *testing.T) {
 		t.Errorf("raw credentials leaked into the stored copy: %s", out)
 	}
 
-	rawOut := maskBody([]byte(body), 16384, maskFieldSet(defaultMaskFields), nil, "text/plain")
-	var raw map[string]any
-	if err := json.Unmarshal(rawOut, &raw); err != nil {
-		t.Fatal(err)
+	plainOut := maskBody([]byte(body), 16384, maskFieldSet(defaultMaskFields), nil, "text/plain")
+	assertOmitted(t, plainOut, omittedUnparsed, len(body))
+}
+
+// TestMaskBodyOverCapNeverLeaks checks a body past the cap is masked in
+// full or dropped, never stored cut and unmasked.
+func TestMaskBodyOverCapNeverLeaks(t *testing.T) {
+	var rows []string
+	for range 300 {
+		rows = append(rows, `{"email":"a@b.co","bvn":"22222222222","note":"`+strings.Repeat("x", 60)+`"}`)
 	}
-	if _, hasRaw := raw["_raw"]; !hasRaw {
-		t.Errorf("non-form content type = %s, want the _raw wrap", rawOut)
+	big := "[" + strings.Join(rows, ",") + "]"
+	cases := []struct {
+		name, body, contentType string
+		maxBytes                int
+	}{
+		{"json past cap", big, "", len(big) / 2},
+		{"json far past cap", big, "", len(big) / 10},
+		{"form past cap", "bvn=22222222222&note=" + strings.Repeat("x", 100), "application/x-www-form-urlencoded", 30},
+	}
+	for _, tc := range cases {
+		out := maskBody([]byte(tc.body), tc.maxBytes, maskFieldSet(defaultMaskFields), nil, tc.contentType)
+		if strings.Contains(string(out), "22222222222") {
+			t.Errorf("%s: masked field leaked: %.80s", tc.name, out)
+		}
+		assertOmitted(t, out, omittedTooLarge, len(tc.body))
 	}
 }
 
-// TestMaskBodyFormEncodedTruncationMarker checks a truncated form still masks
-// and carries the truncation marker.
-func TestMaskBodyFormEncodedTruncationMarker(t *testing.T) {
-	body := "password=hunter2&note=" + strings.Repeat("x", 100)
-	out := maskBody([]byte(body), 30, maskFieldSet(defaultMaskFields), nil, "application/x-www-form-urlencoded")
-	var v map[string]any
-	if err := json.Unmarshal(out, &v); err != nil {
-		t.Fatalf("form wrap is not valid JSON: %v", err)
-	}
-	if v["_truncated"] != true {
-		t.Errorf("_truncated = %v, want true", v["_truncated"])
-	}
-	if form, ok := v["_form"].(map[string]any); !ok || form["password"] != maskedValue {
-		t.Errorf("form = %v, want password masked despite truncation", v["_form"])
-	}
-}
-
-// TestMaskBodyTruncationMarker checks bytes are cut BEFORE parsing and the
-// wrap carries _truncated plus exactly the first maxBytes bytes.
-func TestMaskBodyTruncationMarker(t *testing.T) {
-	body := `{"data": "` + strings.Repeat("x", 100) + `"}`
-	out := maskBody([]byte(body), 20, maskFieldSet(nil), nil, "")
-	var v map[string]any
-	if err := json.Unmarshal(out, &v); err != nil {
-		t.Fatalf("wrap is not valid JSON: %v", err)
-	}
-	if v["_truncated"] != true {
-		t.Errorf("_truncated = %v, want true", v["_truncated"])
-	}
-	if v["_raw"] != body[:20] {
-		t.Errorf("_raw = %q, want first 20 bytes %q", v["_raw"], body[:20])
+// TestMaskBodyMaskingCanBringBodyUnderCap checks the cap applies to the
+// masked output, not the raw input.
+func TestMaskBodyMaskingCanBringBodyUnderCap(t *testing.T) {
+	body := `{"token":"` + strings.Repeat("t", 200) + `","id":1}`
+	out := maskBody([]byte(body), 100, maskFieldSet(defaultMaskFields), nil, "")
+	if string(out) != `{"id":1,"token":"•••"}` {
+		t.Errorf("stored = %s, want the masked body", out)
 	}
 }
 

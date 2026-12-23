@@ -64,27 +64,26 @@ func maskHeaders(src http.Header, deny map[string]struct{}) map[string]string {
 	return out
 }
 
-// maskBody truncates to maxBytes BEFORE json.Unmarshal, masks matched
-// fields, and returns valid JSON bytes or nil for an empty body. Non-JSON
-// form-encoded bodies (per contentType) decode as a form so matched keys
-// still mask instead of persisting raw.
+// maskBody masks the whole body, then enforces maxBytes on the masked
+// output, and returns valid JSON bytes or nil for an empty body. Bodies that
+// cannot be masked (not JSON or a form) or that exceed the cap are stored as
+// a size-only marker, so unmasked bytes never persist.
 func maskBody(body []byte, maxBytes int, fields map[string]struct{}, masker Masker, contentType string) []byte {
 	if len(body) == 0 {
 		return nil
 	}
-	truncated := false
-	if maxBytes > 0 && len(body) > maxBytes {
-		body = body[:maxBytes]
-		truncated = true
+	// Bodies far past the cap would not fit once masked; skip the parse.
+	if maxBytes > 0 && len(body) > parseLimitFactor*maxBytes {
+		return omittedWrap(omittedTooLarge, len(body))
 	}
 	var decoded any
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		if strings.Contains(strings.ToLower(contentType), "x-www-form-urlencoded") {
 			if maskedForm, ok := maskForm(body, fields); ok {
-				return formWrap(maskedForm, truncated)
+				return capMasked(formWrap(maskedForm), maxBytes, len(body))
 			}
 		}
-		return rawWrap(body, truncated)
+		return omittedWrap(omittedUnparsed, len(body))
 	}
 	masked, err := json.Marshal(maskWalk(decoded, fields, masker))
 	if err != nil {
@@ -92,7 +91,31 @@ func maskBody(body []byte, maxBytes int, fields map[string]struct{}, masker Mask
 		// constant rather than fall back to raw bytes and leak
 		masked, _ = json.Marshal(maskWalk(decoded, fields, nil))
 	}
+	return capMasked(masked, maxBytes, len(body))
+}
+
+// parseLimitFactor bounds the bytes decoded per body to this many times
+// MaxBodyBytes.
+const parseLimitFactor = 4
+
+// Reasons recorded under "_omitted" when a body is not stored.
+const (
+	omittedTooLarge = "too_large"
+	omittedUnparsed = "unparsed"
+)
+
+// capMasked returns masked when it fits maxBytes, else a size-only marker.
+func capMasked(masked []byte, maxBytes, size int) []byte {
+	if maxBytes > 0 && len(masked) > maxBytes {
+		return omittedWrap(omittedTooLarge, size)
+	}
 	return masked
+}
+
+// omittedWrap records why a body was not stored and its original size.
+func omittedWrap(reason string, size int) []byte {
+	wrapped, _ := json.Marshal(map[string]any{"_omitted": reason, "bytes": size})
+	return wrapped
 }
 
 // maskForm decodes form-encoded bytes and replaces the values of matched
@@ -143,22 +166,8 @@ func maskQuery(rawQuery string, fields map[string]struct{}) string {
 }
 
 // formWrap packages a masked form as valid JSON under "_form".
-func formWrap(form map[string]any, truncated bool) []byte {
-	wrapper := map[string]any{"_form": form}
-	if truncated {
-		wrapper["_truncated"] = true
-	}
-	wrapped, _ := json.Marshal(wrapper) // string keys/values never fail to marshal
-	return wrapped
-}
-
-// rawWrap packages non-JSON or broken-by-truncation bytes as valid JSON.
-func rawWrap(body []byte, truncated bool) []byte {
-	wrapper := map[string]any{"_raw": string(body)}
-	if truncated {
-		wrapper["_truncated"] = true
-	}
-	wrapped, _ := json.Marshal(wrapper) // string keys/values never fail to marshal
+func formWrap(form map[string]any) []byte {
+	wrapped, _ := json.Marshal(map[string]any{"_form": form}) // string keys/values never fail to marshal
 	return wrapped
 }
 
